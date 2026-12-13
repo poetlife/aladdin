@@ -106,7 +106,11 @@ type telemetryMiddleware struct {
 func (m *telemetryMiddleware) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		procedure := m.procedureOf(r.URL.Path)
+		// 请求级的**可变**主体载体：主体由内层中间件放进它自己那份子 context，
+		// 外层手里这份 ctx 看不到（context 不可变）。留痕在外层写，因此它拿到的
+		// 必须是这个指针，而不是进入认证之前的那个 context。
 		ctx, _ := observability.StartServerSpan(r.Context(), r.Header, procedure)
+		ctx = interceptor.WithSubjectSink(ctx)
 
 		// 响应头必须在写出任何响应字节之前设置，否则会被丢弃。
 		// 跨域部署时还需要配合 Access-Control-Expose-Headers 把它们暴露给浏览器
@@ -142,6 +146,9 @@ func (m *telemetryMiddleware) wrap(next http.Handler) http.Handler {
 //
 // client 为空表示请求未携带（或携带了一个不在白名单里的）上报端标识，
 // 此时**不写这个字段**——写一个未校验的原值会让"按端检索"失去上界。
+//
+// subject_id 取自**请求级载体**而不是 ctx：主体是在内层中间件里放进它自己那份
+// 子 context 的，外层这份 ctx 看不到（见 interceptor.SubjectSink）。
 func (m *telemetryMiddleware) logRequest(ctx context.Context, procedure, client string, status int, elapsed time.Duration) {
 	logger := observability.SpanLogger(ctx, m.logger)
 	if logger == nil {
@@ -157,7 +164,7 @@ func (m *telemetryMiddleware) logRequest(ctx context.Context, procedure, client 
 	if client != "" {
 		fields = append(fields, zap.String("client", client))
 	}
-	if subject, ok := interceptor.SubjectFromContext(ctx); ok {
+	if subject, ok := subjectForLog(ctx); ok {
 		fields = append(fields, zap.String("subject_id", subject.ID))
 	}
 
@@ -168,6 +175,19 @@ func (m *telemetryMiddleware) logRequest(ctx context.Context, procedure, client 
 		return
 	}
 	logger.Info("请求完成", fields...)
+}
+
+// subjectForLog 取回这次请求的主体，供请求留痕书写 subject_id。
+//
+// 先看请求级载体（它是唯一能在**外层**看到内层认证结果的地方），再退回 ctx
+// （直接调用的测试与不经认证的路径）。
+func subjectForLog(ctx context.Context) (rbac.Subject, bool) {
+	if sink, ok := interceptor.SubjectSinkFromContext(ctx); ok {
+		if subject, filled := sink.Subject(); filled {
+			return subject, true
+		}
+	}
+	return interceptor.SubjectFromContext(ctx)
 }
 
 // procedureOf 把请求路径归一成有界的指标属性值。

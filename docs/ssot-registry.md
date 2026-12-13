@@ -34,6 +34,7 @@
 | 当前启用了哪些登录渠道 | `identity.Registry` | [internal/identity/channel.go](../internal/identity/channel.go) |
 | 一个 HTTP 路径是不是浏览器直连的非 RPC 入口（含 galaxy 的发布地址） | `isBrowserEntry` | [internal/server/middleware.go](../internal/server/middleware.go) |
 | 一个上报端标识是否合法（`web` / `cli` 白名单） | `observability.ClientFromHeader` | [internal/observability/client-id.go](../internal/observability/client-id.go) |
+| 一次请求里"这次是谁"怎么从内层传到外层的请求留痕 | 请求级主体载体（`WithSubject` 顺带回填，留痕读它） | [internal/server/interceptor/authn.go](../internal/server/interceptor/authn.go) / [internal/server/middleware.go](../internal/server/middleware.go) |
 | 一个裸 trace_id 是否合法（32 位小写十六进制、非全零） | `observability.ValidTraceID`；前端等价实现是 `parseTraceID` | [internal/observability/tracing.go](../internal/observability/tracing.go) |
 | 服务端签发的浏览器 cookie 怎么构造、怎么取（属性集合唯一入口） | `opaqueCookie` / `cookieValue` | [internal/server/cookie.go](../internal/server/cookie.go) |
 | 一份浏览器直连的一次性凭据是否用过、是否还有效（导航状态与待绑定凭据共用） | `oneTimeStore` | [internal/server/one_time_store.go](../internal/server/one_time_store.go) |

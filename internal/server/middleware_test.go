@@ -294,6 +294,70 @@ func TestPublicPathBestEffortIdentifiesSubject(t *testing.T) {
 	}
 }
 
+// 请求留痕必须带 subject_id。
+//
+// 这一条曾经**永远不成立**：主体是在内层 authMiddleware 里用 `r.WithContext`
+// 放进子 context 的，而请求留痕写在最外层——外层手里那个 ctx 是进入认证之前的
+// 那一份，`SubjectFromContext` 因此恒为 false。表现是每条业务日志都少一个
+// `subject_id`，而"谁在反复越权"这个问题恰恰靠它回答。
+//
+// 断言方式是"把两个中间件串起来"，而不是各自单独跑：分开跑时两边都成立，缺陷
+// 只在它们**组合**起来时出现。
+func TestRequestLogCarriesSubjectID(t *testing.T) {
+	const procedure = "/aladdin.identity.v1.IdentityService/WhoAmI"
+
+	machine := interceptor.NewTokenAuthenticator()
+	machine.Add("tok", rbac.Subject{ID: "sub_1"})
+	authn := &authMiddleware{authn: machine, errorWriter: connect.NewErrorWriter(), logger: zap.NewNop()}
+
+	cases := []struct {
+		name string
+		// path 是被请求的地址：认证路径（authenticated_only）与公开路径都走一遍，
+		// 因为主体进入 context 的那两行代码不同。
+		path, auth string
+		want       string
+	}{
+		{"需要认证的方法带凭证", procedure, "Bearer tok", "sub_1"},
+		{"公开方法带凭证（尽力识别）", "/aladdin.telemetry.v1.TelemetryService/ReportEvents", "Bearer tok", "sub_1"},
+		{"公开方法匿名", "/aladdin.telemetry.v1.TelemetryService/ReportEvents", "", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			telemetry, logs := newTestTelemetry(t,
+				[]string{"/aladdin.identity.v1.IdentityService/", "/aladdin.telemetry.v1.TelemetryService/"})
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			// 公开方法要真的被放行到 handler：那两行"尽力识别"的代码在
+			// authMiddleware 里，不在 telemetry 里。
+			telemetry.wrap(authn.wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))).ServeHTTP(httptest.NewRecorder(), req)
+
+			entries := logs.FilterMessage("请求完成").All()
+			if len(entries) != 1 {
+				t.Fatalf("请求留痕条数 = %d，期望 1", len(entries))
+			}
+			got, ok := entries[0].ContextMap()["subject_id"].(string)
+			if tc.want == "" {
+				if ok {
+					t.Errorf("匿名请求不该有 subject_id，实际 %q", got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("请求留痕里没有 subject_id：%v", entries[0].ContextMap())
+			}
+			if got != tc.want {
+				t.Errorf("subject_id = %q，期望 %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // flushingRecorder 是一个会记下"刷过没有"的 ResponseWriter。
 type flushingRecorder struct {
 	http.ResponseWriter

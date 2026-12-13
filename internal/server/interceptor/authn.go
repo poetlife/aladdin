@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/poetlife/aladdin/internal/rbac"
 )
@@ -123,10 +124,71 @@ type subjectCtxKey struct{}
 
 var subjectKey = subjectCtxKey{}
 
+// subjectSinkCtxKey 是请求级主体载体的键。
+type subjectSinkCtxKey struct{}
+
+var subjectSinkKey = subjectSinkCtxKey{}
+
+// SubjectSink 是请求级的**可变**主体载体。
+//
+// 主体本身放在 context 里（见 WithSubject），而 context 不可变：内层中间件用
+// `r.WithContext` 换出子 context 之后，外层手里那个 ctx 就看不到它。偏偏请求
+// 留痕是外层写的——它要回答"这次调用是谁发的"，却只能看到进入认证之前的那份
+// context。于是一个只放指针的载体补上这一步：外层放进 context，内层认证成功时
+// 由 WithSubject 顺手回填。
+//
+// 它**只服务于留痕**，不是判定的来源：判定读的仍然是 context 里那个主体
+// （见 SubjectFromContext）。加了这把锁是因为一个请求里可能有多条 goroutine
+// 读到同一个载体，而"日志里少一个字段"不值得用数据竞争去换。
+type SubjectSink struct {
+	mu      sync.Mutex
+	subject rbac.Subject
+	filled  bool
+}
+
+// NewSubjectSink 构造一个空的请求级载体。
+func NewSubjectSink() *SubjectSink { return &SubjectSink{} }
+
+// WithSubjectSink 把一个请求级载体放进 context。
+//
+// 由最外层（留痕）中间件放一次；其余层只通过 WithSubject 隐式回填。
+func WithSubjectSink(ctx context.Context) context.Context {
+	return context.WithValue(ctx, subjectSinkKey, NewSubjectSink())
+}
+
+// SubjectSinkFromContext 取回请求级载体。
+func SubjectSinkFromContext(ctx context.Context) (*SubjectSink, bool) {
+	sink, ok := ctx.Value(subjectSinkKey).(*SubjectSink)
+	return sink, ok
+}
+
+// Subject 取回最近一次回填的主体。
+func (s *SubjectSink) Subject() (rbac.Subject, bool) {
+	if s == nil {
+		return rbac.Subject{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.subject, s.filled
+}
+
+func (s *SubjectSink) fill(subject rbac.Subject) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.subject = subject
+	s.filled = true
+}
+
 // WithSubject 把已确认的主体放入 context。
 //
 // 由 HTTP 中间件调用一次；鉴权拦截器只读取，不写入。
+//
+// 它同时回填请求级载体（存在时），因此**任何**一处放主体的地方都会顺带被
+// 请求留痕看到，不需要调用点自己记得去补一次留痕。
 func WithSubject(ctx context.Context, subject rbac.Subject) context.Context {
+	if sink, ok := SubjectSinkFromContext(ctx); ok {
+		sink.fill(subject)
+	}
 	return context.WithValue(ctx, subjectKey, subject)
 }
 
