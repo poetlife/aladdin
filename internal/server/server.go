@@ -249,6 +249,17 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 		registeredPaths = append(registeredPaths, path)
 	}
 
+	// serviceNames 收集所有**业务**服务名，供健康检查与 gRPC 反射使用。
+	//
+	// 它与注册动作**同处**（registerService）而不是另写一张清单：两处各写一份
+	// 必然漂移，而漏掉的后果不会报错——那条服务在健康检查里不存在、在反射里
+	// 看不见，排障时表现为"这个服务好像不存在"（RegistrationService 就漏过一次）。
+	var serviceNames []string
+	registerService := func(name, path string, handler http.Handler) {
+		register(path, handler)
+		serviceNames = append(serviceNames, name)
+	}
+
 	// 所有业务服务共用这一组拦截器，顺序不可调换：
 	//
 	//   1. 失败转换在外层，把方法返回的领域错误编码成带 FailureDetail 的
@@ -261,13 +272,13 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 		connect.WithInterceptors(failureInterceptor, authorizer.Interceptor()),
 	}
 	rbacPath, rbacHandler := rbacv1connect.NewRBACServiceHandler(NewRBACService(store, engine, lifecycleGate), opts...)
-	register(rbacPath, rbacHandler)
+	registerService(rbacv1connect.RBACServiceName, rbacPath, rbacHandler)
 
 	identityPath, identityHandler := identityv1connect.NewIdentityServiceHandler(identitySrv, opts...)
-	register(identityPath, identityHandler)
+	registerService(identityv1connect.IdentityServiceName, identityPath, identityHandler)
 
 	registrationPath, registrationHandler := identityv1connect.NewRegistrationServiceHandler(registrationSrv, opts...)
-	register(registrationPath, registrationHandler)
+	registerService(identityv1connect.RegistrationServiceName, registrationPath, registrationHandler)
 
 	// 重定向型登录渠道的浏览器直连端点。它们不是 RPC（浏览器导航带不了请求头），
 	// 因此不走 Connect handler，但要经同一个 register 注册——这样遥测的路径
@@ -286,7 +297,7 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 	// 任何一个由客户端决定大小的入口——字节根本不经过这里（见
 	// docs/design/objectstore/README.md）。
 	profilePath, profileHandler := profilev1connect.NewProfileServiceHandler(profileSrv, opts...)
-	register(profilePath, profileHandler)
+	registerService(profilev1connect.ProfileServiceName, profilePath, profileHandler)
 
 	// 事件通道的地基：一条连接级的总线（谁订了什么、往谁推）加一张主题类型
 	// 注册表（哪些资源可订阅、订阅它要什么权限、谁算属主）。**两者都是进程内
@@ -314,7 +325,7 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 		connect.WithReadMaxBytes(galaxyReadMaxBytes),
 	}, opts...)
 	galaxyPath, galaxyHandler := galaxyv1connect.NewGalaxyServiceHandler(galaxySrv, galaxyOpts...)
-	register(galaxyPath, galaxyHandler)
+	registerService(galaxyv1connect.GalaxyServiceName, galaxyPath, galaxyHandler)
 
 	// galaxy 往事件通道里注册它的主题类型。**属主自己给权限码与归属判定**，
 	// 通道不认识"工程"：权限码取自权限目录，归属判定复用读工程的那一处入口
@@ -338,7 +349,7 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 		Shutdown: shuttingDown,
 	}, logger)
 	eventsPath, eventsHandler := eventsv1connect.NewEventsServiceHandler(eventsSrv, opts...)
-	register(eventsPath, eventsHandler)
+	registerService(eventsv1connect.EventsServiceName, eventsPath, eventsHandler)
 
 	// 客户端事件上报。**它是一条公开方法**（见 telemetry.proto 与
 	// docs/design/rbac/server-permissions.md）：登录页上的失败、命令行未登录就退出
@@ -352,7 +363,7 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 	telemetryRecorder := telemetry.NewRecorder(logger, telemetry.NewLimiter(telemetry.DefaultLimits), tel.Events)
 	telemetryPath, telemetryHandler := telemetryv1connect.NewTelemetryServiceHandler(
 		NewTelemetryService(telemetryRecorder), opts...)
-	register(telemetryPath, telemetryHandler)
+	registerService(telemetryv1connect.TelemetryServiceName, telemetryPath, telemetryHandler)
 
 	// 客户端事件的只读管理面。它与上面的上报服务**准入条件正相反**（那边公开、
 	// 这边要 telemetry.read），因此是两个服务而不是一个服务的两个方法。
@@ -362,13 +373,13 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 	// docs/observability.md）。
 	telemetryAdminPath, telemetryAdminHandler := telemetryv1connect.NewTelemetryAdminServiceHandler(
 		NewTelemetryAdminService(tel.Events, profiles, logger), opts...)
-	register(telemetryAdminPath, telemetryAdminHandler)
+	registerService(telemetryv1connect.TelemetryAdminServiceName, telemetryAdminPath, telemetryAdminHandler)
 
 	// 部署实例自述。它与遥测管理面同属运维分组，但**没有共同状态**：那个查的是
 	// 落库的事件，这个读的是构建期注入 + 运行期常量，因此不共用服务、也不共用
 	// 存储。两者都是只读，准入条件各写在各自的 proto 注解里。
 	opsPath, opsHandler := opsv1connect.NewOpsServiceHandler(NewOpsService(), opts...)
-	register(opsPath, opsHandler)
+	registerService(opsv1connect.OpsServiceName, opsPath, opsHandler)
 
 	// 技能目录。**它的字节与 galaxy 的资产在同一个桶里**，靠 `skills/` 那一段
 	// 前缀并排；远端拉取是本模块唯一一条出站请求路径，目标由来源的形状白名单
@@ -383,10 +394,10 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 		Logger:  logger,
 	})
 	skillPath, skillHandler := skillv1connect.NewSkillServiceHandler(NewSkillService(skillCore, logger), opts...)
-	register(skillPath, skillHandler)
+	registerService(skillv1connect.SkillServiceName, skillPath, skillHandler)
 	skillAdminPath, skillAdminHandler := skillv1connect.NewSkillAdminServiceHandler(
 		NewSkillAdminService(skillCore, logger), opts...)
-	register(skillAdminPath, skillAdminHandler)
+	registerService(skillv1connect.SkillAdminServiceName, skillAdminPath, skillAdminHandler)
 
 	// 发布地址：浏览器直连的非 RPC 入口。它**不经过鉴权**（发布态公开匿名，
 	// 地址即凭据），因此必须登记在 middleware 的浏览器直连清单里，否则会在
@@ -395,20 +406,9 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 	// 它按前缀注册，而清单里的判定也按同一个前缀——两处引用同一个常量。
 	register(galaxy.PublicPathPrefix, PublicProjectHandler(galaxyCore, logger))
 
-	// 健康检查与反射：不参与业务鉴权，由 authMiddleware 的
-	// infraProcedurePrefixes 显式放行。
-	serviceNames := []string{
-		rbacv1connect.RBACServiceName,
-		identityv1connect.IdentityServiceName,
-		profilev1connect.ProfileServiceName,
-		galaxyv1connect.GalaxyServiceName,
-		eventsv1connect.EventsServiceName,
-		telemetryv1connect.TelemetryServiceName,
-		telemetryv1connect.TelemetryAdminServiceName,
-		skillv1connect.SkillServiceName,
-		skillv1connect.SkillAdminServiceName,
-		opsv1connect.OpsServiceName,
-	}
+	// 健康检查与反射：不参与业务鉴权（由 authMiddleware 的 infraProcedures 显式
+	// 放行）。服务清单取自上面注册时收集的那一份——**不在调用侧再抄一遍**，
+	// 否则加一个服务就要记得改两处，而漏掉的那一处不会报错。
 	healthPath, healthHandler := grpchealth.NewHandler(grpchealth.NewStaticChecker(serviceNames...))
 	register(healthPath, healthHandler)
 
