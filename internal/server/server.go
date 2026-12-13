@@ -423,7 +423,11 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 
 	// 中间件顺序固定：链路追踪 → 认证。
 	// 认证之后才交给 handler 读请求体，未认证的请求不会被完整读取一遍。
-	telemetry := &telemetryMiddleware{metrics: metrics, logger: logger, registeredPaths: registeredPaths}
+	telemetry := &telemetryMiddleware{
+		metrics:    metrics,
+		logger:     logger,
+		procedures: registeredProcedures(registeredPaths),
+	}
 	authn := &authMiddleware{
 		authn:       authenticator,
 		errorWriter: connect.NewErrorWriter(),

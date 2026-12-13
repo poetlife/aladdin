@@ -189,7 +189,7 @@ func TestPublishAddressIsABrowserEntry(t *testing.T) {
 // 数增长——那正是"指标属性必须受控"要防的事。
 func TestPublishAddressIsNormalizedForMetrics(t *testing.T) {
 	middleware := &telemetryMiddleware{
-		registeredPaths: []string{galaxy.PublicPathPrefix},
+		procedures: registeredProcedures([]string{galaxy.PublicPathPrefix}),
 	}
 	for _, projectID := range []string{"prj_a", "prj_b", "prj_c"} {
 		path := galaxy.PublicPathPrefix + projectID

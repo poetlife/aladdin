@@ -33,6 +33,8 @@
 | 一份渠道凭证是否可信、代表哪个渠道上的哪个身份 | `identity.TokenVerifier` 接口；每个渠道一个实现 | [internal/identity/channel.go](../internal/identity/channel.go)（Google 实现见 [google_verifier.go](../internal/identity/google_verifier.go)、GitHub 见 [github_verifier.go](../internal/identity/github_verifier.go)） |
 | 当前启用了哪些登录渠道 | `identity.Registry` | [internal/identity/channel.go](../internal/identity/channel.go) |
 | 一个 HTTP 路径是不是浏览器直连的非 RPC 入口（含 galaxy 的发布地址） | `isBrowserEntry` | [internal/server/middleware.go](../internal/server/middleware.go) |
+| 一个 HTTP 路径在指标与日志里归一到哪个取值（有界：精确过程名 / 发布地址前缀 / `unmatched`） | `telemetryMiddleware.procedureOf` | [internal/server/middleware.go](../internal/server/middleware.go) |
+| 一个路径是不是基础设施过程（健康检查、反射；按精确过程名，不吃前缀） | `isInfraProcedure` | [internal/server/middleware.go](../internal/server/middleware.go) |
 | 一个上报端标识是否合法（`web` / `cli` 白名单） | `observability.ClientFromHeader` | [internal/observability/client-id.go](../internal/observability/client-id.go) |
 | 一次请求里"这次是谁"怎么从内层传到外层的请求留痕 | 请求级主体载体（`WithSubject` 顺带回填，留痕读它） | [internal/server/interceptor/authn.go](../internal/server/interceptor/authn.go) / [internal/server/middleware.go](../internal/server/middleware.go) |
 | 一个裸 trace_id 是否合法（32 位小写十六进制、非全零） | `observability.ValidTraceID`；前端等价实现是 `parseTraceID` | [internal/observability/tracing.go](../internal/observability/tracing.go) |

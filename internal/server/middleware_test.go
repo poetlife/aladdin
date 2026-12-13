@@ -11,6 +11,8 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/poetlife/aladdin/internal/observability"
 	"github.com/poetlife/aladdin/internal/rbac"
@@ -35,7 +37,10 @@ func newTestTelemetry(t *testing.T, registeredPaths []string) (*telemetryMiddlew
 	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 
 	core, logs := observer.New(zapcore.DebugLevel)
-	return &telemetryMiddleware{logger: zap.New(core), registeredPaths: registeredPaths}, logs
+	return &telemetryMiddleware{
+		logger:     zap.New(core),
+		procedures: registeredProcedures(registeredPaths),
+	}, logs
 }
 
 // serve 让一个什么都不做的 handler 走一遍中间件。
@@ -122,7 +127,7 @@ func TestProbeAndUnmatchedLoggedAtDebug(t *testing.T) {
 
 // 放行清单里**只能**是浏览器直连的非 RPC 入口。
 //
-// 它与 infraProcedurePrefixes 的区别是类别：那份是 Connect 官方组件提供的
+// 它与 infraProcedures 的区别是类别：那份是 Connect 官方组件提供的
 // 框架服务（确实是 RPC，只是没有 aladdin 的权限注解），这份根本不是 RPC。
 // 两者的边界一旦混掉，就会出现"某个业务 RPC 被静默放行"。
 func TestBrowserEntryPathsAreNotRPCProcedures(t *testing.T) {
@@ -142,11 +147,11 @@ func TestBrowserEntryPathsAreNotRPCProcedures(t *testing.T) {
 	}
 }
 
-// 基础设施前缀也**不得**落进浏览器直连清单。
+// 基础设施过程也**不得**落进浏览器直连清单。
 func TestInfraProceduresAreNotBrowserEntries(t *testing.T) {
-	for _, prefix := range infraProcedurePrefixes {
-		if isBrowserEntry(prefix) {
-			t.Errorf("%q 同时在浏览器直连清单里", prefix)
+	for _, procedure := range infraProcedures {
+		if isBrowserEntry(procedure) {
+			t.Errorf("%q 同时在浏览器直连清单里", procedure)
 		}
 	}
 }
@@ -355,6 +360,175 @@ func TestRequestLogCarriesSubjectID(t *testing.T) {
 				t.Errorf("subject_id = %q，期望 %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// 指标属性 procedure 必须**有界**。
+//
+// 缺陷的形状：归一曾经对已注册服务只做前缀匹配、命中后原样返回整条路径。于是
+// `/aladdin.rbac.v1.RBACService/<随便什么>` 都能通过归一，外部扫描器每换一个
+// 后缀就为同一个服务造一个新时序——时序数量随流量无限增长。
+//
+// 这里断言的是**服务前缀下的任意后缀都归一到同一个取值**，同时真实的过程名
+// 仍然归一到自己（否则指标会失去区分度，等于把有界换成了无信息）。
+func TestProcedureOfIsBounded(t *testing.T) {
+	m := &telemetryMiddleware{
+		procedures: registeredProcedures([]string{"/aladdin.rbac.v1.RBACService/"}),
+	}
+
+	// 真实方法：必须归一到它自己（GET 与 POST 同一条路径，因此也同一条时序）。
+	for _, path := range []string{
+		"/aladdin.rbac.v1.RBACService/ListRoles",
+		"/aladdin.rbac.v1.RBACService/GetRole",
+	} {
+		if got := m.procedureOf(path); got != path {
+			t.Errorf("%s 归一成了 %q，期望保持自身", path, got)
+		}
+	}
+
+	// 服务前缀下的任意随机后缀：**全部**归一到 procedureUnmatched。
+	for _, path := range []string{
+		"/aladdin.rbac.v1.RBACService/",
+		"/aladdin.rbac.v1.RBACService/nope",
+		"/aladdin.rbac.v1.RBACService/ListRoles/extra",
+		"/aladdin.rbac.v1.RBACService/" + strings.Repeat("x", 64),
+	} {
+		if got := m.procedureOf(path); got != procedureUnmatched {
+			t.Errorf("%s 归一成了 %q，期望 %q（否则扫描器可以无限制造时序）",
+				path, got, procedureUnmatched)
+		}
+	}
+
+	// 完全不相干的路径同理。
+	if got := m.procedureOf("/random/scanner"); got != procedureUnmatched {
+		t.Errorf("未知路径归一成了 %q", got)
+	}
+}
+
+// 基础设施过程按**精确过程名**放行与归一，不吃前缀。
+//
+// 前缀匹配会让 `/grpc.health.v1.Health/<任意串>` 也获得"框架服务"的豁免——
+// 它既不该被放行到 handler，也不该在指标里和健康探针落进同一个时序。
+func TestInfraProceduresAreExact(t *testing.T) {
+	m := &telemetryMiddleware{procedures: registeredProcedures(nil)}
+
+	for _, procedure := range infraProcedures {
+		if !isInfraProcedure(procedure) {
+			t.Errorf("%q 应当被认作基础设施过程", procedure)
+		}
+		if got := m.procedureOf(procedure); got != procedure {
+			t.Errorf("%q 归一成了 %q，期望保持自身", procedure, got)
+		}
+	}
+	for _, path := range []string{
+		"/grpc.health.v1.Health/",
+		"/grpc.health.v1.Health/SomethingElse",
+		"/grpc.reflection.v1.ServerReflection/",
+	} {
+		if isInfraProcedure(path) {
+			t.Errorf("%q 不该被认作基础设施过程（只认精确过程名）", path)
+		}
+		if got := m.procedureOf(path); got != procedureUnmatched {
+			t.Errorf("%q 归一成了 %q", path, got)
+		}
+	}
+}
+
+// 非 RPC 客户端问到未知地址时，服务端的回答**不能是 500**。
+//
+// 这一类请求（浏览器直接访问、curl、扫描器）没有 RPC 协议可依，因此走的是
+// httpStatusFor 的兜底。缺陷是它漏了"未实现"这一档，于是所有这类请求都被
+// 映射成 500——一次地址打错在面板上呈现为"服务端坏了"。
+//
+// **只测兜底那一档**：带 Connect / gRPC 协议形状的请求由 connect-go 的
+// ErrorWriter 按协议写出，状态码也由它决定（未实现是 501），中间件不重复判定
+// "这是不是 RPC"——那会成为同一判断的第二份实现。
+func TestUnknownPathForNonRPCClientIsNotFound(t *testing.T) {
+	m := &authMiddleware{
+		authn:       interceptor.NewTokenAuthenticator(),
+		errorWriter: connect.NewErrorWriter(),
+		logger:      zap.NewNop(),
+	}
+
+	// 只列**协议形状确实不属于任何 RPC** 的请求：没有 content-type 的 POST
+	// （curl、扫描器）与 text/plain。带 `application/*` 的 POST 会被 connect-go
+	// 的 ErrorWriter 当成 Connect 一元调用（它的前缀就是 `application/`），状态码
+	// 由那条协议自己给 501——那是它的判断，中间件不重复判一份。
+	cases := []struct{ name, method, contentType string }{
+		{"curl POST（无 content-type）", http.MethodPost, ""},
+		{"text/plain POST", http.MethodPost, "text/plain"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/nope", nil)
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			rec := httptest.NewRecorder()
+			m.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Fatal("未知路径被放行到了下一个 handler")
+			})).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("状态码 = %d，期望 404（未知地址不是服务端故障）", rec.Code)
+			}
+		})
+	}
+}
+
+// httpStatusFor 的映射表本身就是被测的：它是非 RPC 兜底响应的唯一一处映射。
+func TestHTTPStatusForConnectCodes(t *testing.T) {
+	cases := map[connect.Code]int{
+		connect.CodeUnauthenticated:  http.StatusUnauthorized,
+		connect.CodePermissionDenied: http.StatusForbidden,
+		connect.CodeNotFound:         http.StatusNotFound,
+		connect.CodeUnimplemented:    http.StatusNotFound,
+		connect.CodeUnavailable:      http.StatusServiceUnavailable,
+		connect.CodeInvalidArgument:  http.StatusBadRequest,
+		connect.CodeInternal:         http.StatusInternalServerError,
+	}
+	for code, want := range cases {
+		if got := httpStatusFor(code); got != want {
+			t.Errorf("%s 映射成了 %d，期望 %d", code, got, want)
+		}
+	}
+}
+
+// 服务前缀必须真的展开成方法级取值。
+//
+// 展开依靠 proto 描述符。若某个服务的描述符查不到（例如注册与生成产物不同步），
+// 展开会**静默地**不产生任何条目，于是那个服务的每个请求都被归一到 unmatched
+// ——指标不会爆，但这条服务的指标也没了，而没有任何东西会报错。这条用例遍历
+// 全部本仓库定义的 proto 服务把它钉住。
+func TestEveryProtoServiceExpandsToItsMethods(t *testing.T) {
+	var services []string
+	protoregistry.GlobalFiles.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+		if !strings.HasPrefix(fd.Path(), "aladdin/") {
+			return true
+		}
+		descriptors := fd.Services()
+		for i := range descriptors.Len() {
+			services = append(services, "/"+string(descriptors.Get(i).FullName())+"/")
+		}
+		return true
+	})
+	if len(services) == 0 {
+		t.Fatal("没有找到任何服务：描述符可能未注册")
+	}
+
+	procedures := registeredProcedures(services)
+	for _, service := range services {
+		name := strings.Trim(service, "/")
+		found := 0
+		for procedure := range procedures {
+			if strings.HasPrefix(procedure, service) {
+				found++
+			}
+		}
+		if found == 0 {
+			t.Errorf("%s 没有展开出任何方法：它的指标会全部落到 %q，且不会报错",
+				name, procedureUnmatched)
+		}
 	}
 }
 

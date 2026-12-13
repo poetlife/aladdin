@@ -9,7 +9,11 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"connectrpc.com/grpchealth"
+	"connectrpc.com/grpcreflect"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/poetlife/aladdin/internal/galaxy"
 	"github.com/poetlife/aladdin/internal/observability"
@@ -24,15 +28,22 @@ import (
 // **业务方法**，而这两个是框架服务，由编排系统与调试工具调用。
 //
 // 这份清单应当保持极短。任何业务方法进入它都是缺陷。
-var infraProcedurePrefixes = []string{
-	"/grpc.health.v1.Health/",
-	"/grpc.reflection.v1.",
-	"/grpc.reflection.v1alpha.",
+//
+// 用**精确过程名**而不是服务前缀：这两个框架服务各只有一个方法，前缀匹配会让
+// `/grpc.health.v1.Health/<任意串>` 也吃到放行与指标归一的豁免——那与
+// "指标属性必须有界"背道而驰（见 procedureOf）。
+var infraProcedures = []string{
+	"/" + grpchealth.HealthV1ServiceName + "/Check",
+	"/" + grpchealth.HealthV1ServiceName + "/Watch",
+	// 反射服务的方法名是 gRPC 协议的一部分（不随实现演进而改），因此这里写成
+	// 字面量。grpcreflect 只导出服务名，方法名在它自己的包内不可见。
+	"/" + grpcreflect.ReflectV1ServiceName + "/ServerReflectionInfo",
+	"/" + grpcreflect.ReflectV1AlphaServiceName + "/ServerReflectionInfo",
 }
 
 func isInfraProcedure(path string) bool {
-	for _, prefix := range infraProcedurePrefixes {
-		if strings.HasPrefix(path, prefix) {
+	for _, procedure := range infraProcedures {
+		if path == procedure {
 			return true
 		}
 	}
@@ -41,7 +52,7 @@ func isInfraProcedure(path string) bool {
 
 // browserEntryPaths 是浏览器直接导航进入的**非 RPC** 入口。
 //
-// 它们与 infraProcedurePrefixes 的区别是**类别**而不是松紧：
+// 它们与 infraProcedures 的区别是**类别**而不是松紧：
 //
 //   - 那份清单里是 Connect 官方组件提供的框架服务，它们**确实是 RPC**，
 //     只是没有 aladdin 的权限注解；
@@ -89,6 +100,62 @@ func isBrowserEntry(path string) bool {
 // 时序，时序数量随流量增长——这正是"指标属性必须有界"要防的事。
 const procedureUnmatched = "unmatched"
 
+// registeredProcedures 把"注册到 mux 的路径"折成一张**方法级**的取值表。
+//
+// mux 上一条 RPC 服务是按 `/pkg.Service/` 这个前缀注册的，但指标属性必须是
+// **精确的过程名**：前缀匹配会让 `/pkg.Service/<任意随机串>` 也通过归一，
+// 于是任意一次扫描都能为同一个服务造出无穷多个时序——那正是上面那条约束要防
+// 的事。因此服务路径在这里展开成它真实注册的方法列表（描述符是唯一信源），
+// 未命中这张表的一律归一到 procedureUnmatched。
+//
+// 非服务的前缀挂载（只有 galaxy 的发布地址）不展开：它的最后一段是不可猜的
+// 工程标识，由 procedureOf 按前缀单独归一。
+func registeredProcedures(paths []string) map[string]bool {
+	set := make(map[string]bool, len(paths)+len(infraProcedures))
+	for _, path := range paths {
+		service, ok := serviceNameOf(path)
+		if !ok {
+			if !strings.HasSuffix(path, "/") {
+				set[path] = true
+			}
+			continue
+		}
+		desc, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(service))
+		if err != nil {
+			continue
+		}
+		serviceDesc, ok := desc.(protoreflect.ServiceDescriptor)
+		if !ok {
+			continue
+		}
+		methods := serviceDesc.Methods()
+		for i := range methods.Len() {
+			set["/"+service+"/"+string(methods.Get(i).Name())] = true
+		}
+	}
+	// 框架服务（健康检查、反射）不在上面那张注册表里：反射服务的描述符是它自己
+	// 嵌入式的那一份，名字与对外过程名不同。它们是显式清单，见 infraProcedures。
+	for _, procedure := range infraProcedures {
+		set[procedure] = true
+	}
+	return set
+}
+
+// serviceNameOf 判定一条注册路径是不是 RPC 服务前缀，是则返回服务全名。
+//
+// 形状是 `/pkg.Service/`：一段、带点、以斜杠结尾。发布地址 `/g/` 也以斜杠
+// 结尾，但它的那一段不带点——它不是一个服务。
+func serviceNameOf(path string) (string, bool) {
+	if !strings.HasPrefix(path, "/") || !strings.HasSuffix(path, "/") {
+		return "", false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/")
+	if inner == "" || strings.Contains(inner, "/") || !strings.Contains(inner, ".") {
+		return "", false
+	}
+	return inner, true
+}
+
 // telemetryMiddleware 在 HTTP 层起 server span、回写链路标识并记录请求指标。
 //
 // 它必须排在最外层：被拒绝的请求同样需要留痕，否则无法回答
@@ -99,8 +166,9 @@ const procedureUnmatched = "unmatched"
 type telemetryMiddleware struct {
 	metrics *observability.Metrics
 	logger  *zap.Logger
-	// registeredPaths 是注册到 mux 的全部路径，用于把请求路径归一成有界取值。
-	registeredPaths []string
+	// procedures 是注册到 mux 的**方法级**过程名集合，用于把请求路径归一成
+	// 有界取值（见 registeredProcedures）。
+	procedures map[string]bool
 }
 
 func (m *telemetryMiddleware) wrap(next http.Handler) http.Handler {
@@ -191,6 +259,10 @@ func subjectForLog(ctx context.Context) (rbac.Subject, bool) {
 }
 
 // procedureOf 把请求路径归一成有界的指标属性值。
+//
+// 取值只有三类：发布地址归一到它的前缀、**精确命中**一个已注册过程名时取该
+// 过程名、其余一律 procedureUnmatched。刻意不做前缀匹配：`/pkg.Service/<随机串>`
+// 若原样成为属性值，扫一次就能造出无穷多个时序（见 registeredProcedures）。
 func (m *telemetryMiddleware) procedureOf(path string) string {
 	// 发布地址的最后一段是**不可猜的工程标识**。直接拿它当指标属性会让时序
 	// 数量随被访问的页面数增长，而"每个页面各占一个时序"正是这条约束要防的事。
@@ -198,10 +270,8 @@ func (m *telemetryMiddleware) procedureOf(path string) string {
 	if strings.HasPrefix(path, galaxy.PublicPathPrefix) {
 		return galaxy.PublicPathPrefix
 	}
-	for _, registered := range m.registeredPaths {
-		if strings.HasPrefix(path, registered) {
-			return path
-		}
+	if m.procedures[path] {
+		return path
 	}
 	return procedureUnmatched
 }
@@ -331,13 +401,20 @@ func (m *authMiddleware) wrap(next http.Handler) http.Handler {
 //
 // 只用于**非 RPC 请求**的兜底响应；RPC 客户端看到的错误形状由
 // ErrorWriter 决定，不经过这里。
+//
+// 映射与 connect-go 自己的规则（protocol_connect.go 的 connectCodeToHTTP）
+// 保持一致，只在一处**刻意不同**：未实现在这里对应 404 而不是 501。这条路径上
+// 的错误码来自"这个地址不是一个 RPC 方法"——浏览器与扫描器问的是一个不存在的
+// 地址，标准库与反向代理对它的回答都是 404；501 会被读成"服务端不支持这个
+// 功能"，而真实结论只是"没有这个页面"，它还会让外部监控把一次扫描算成服务端
+// 故障。
 func httpStatusFor(code connect.Code) int {
 	switch code {
 	case connect.CodeUnauthenticated:
 		return http.StatusUnauthorized
 	case connect.CodePermissionDenied:
 		return http.StatusForbidden
-	case connect.CodeNotFound:
+	case connect.CodeNotFound, connect.CodeUnimplemented:
 		return http.StatusNotFound
 	case connect.CodeUnavailable:
 		return http.StatusServiceUnavailable
