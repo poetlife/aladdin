@@ -144,7 +144,7 @@ avatars/<主体标识>
 | 直传的公共契约与内存实现 | [internal/objectstore/upload.go](../../../internal/objectstore/upload.go) |
 | COS 实现（签发凭证、Head、删除、读取地址） | [internal/objectstore/cosupload/](../../../internal/objectstore/cosupload/) |
 | 上限与"是否启用"随档案一起下发的接入 | [internal/server/profile_service.go](../../../internal/server/profile_service.go) |
-| 请求体读上限（头像上传是唯一由客户端决定大小的入口） | [internal/server/server.go](../../../internal/server/server.go) |
+| 请求体读上限（**所有服务共用同一个缺省**；头像的字节根本不经过请求体，见 [../objectstore/README.md](../objectstore/README.md)） | [internal/server/server.go](../../../internal/server/server.go) |
 | 桶地址与密钥的配置校验 | [internal/config/config.go](../../../internal/config/config.go) |
 | 桶的创建、私有读写与密钥文件的权限 | [docs/deploy.md](../../deploy.md) |
 

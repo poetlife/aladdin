@@ -72,11 +72,12 @@ make test-e2e
 
 ## 生成产物的同步校验
 
-`make test` 内的 `internal/rbac/catalog_test.go` 会额外校验三件事，它们失败时**不要**用改测试的方式绕过：
+`make test` 内的 `internal/rbac/catalog_test.go` 会额外校验四件事，它们失败时**不要**用改测试的方式绕过：
 
 1. 生成产物与 `api/permissions/catalog.yaml` 同步（不一致时运行 `make gen`）；
 2. proto 方法注解引用的权限码都已在权限目录中登记；
-3. 每个 gRPC 方法都能被归入 public / authenticated-only / requires-permission 三类之一——没有被归类的就是漏写注解的业务方法。
+3. 每个 gRPC 方法都能被归入 public / authenticated-only / requires-permission 三类之一——没有被归类的就是漏写注解的业务方法；
+4. `api/proto/` 下**每个声明了 service 的 proto 文件**都已被该测试导入。这一条防的是"检查范围静默缩小"：全量注解校验遍历的是已注册的描述符，漏导一个包不会让任何用例失败，只会让那个服务的方法从所有检查里消失。
 
 ## 覆盖率
 

@@ -289,7 +289,7 @@
 | 资产的持久化 | [internal/galaxy/gormstore/asset.go](../../../internal/galaxy/gormstore/asset.go) |
 | 直传的公共契约与内存实现 | [internal/objectstore/upload.go](../../../internal/objectstore/upload.go) |
 | COS 实现（签发凭证、Head、删除、读取地址、公开区上架） | [internal/objectstore/cosupload/](../../../internal/objectstore/cosupload/) |
-| 按方法区分的请求体读上限 | [internal/server/server.go](../../../internal/server/server.go) |
+| 请求体读上限（**所有服务共用同一个缺省**，见 [../rbac/server-permissions.md](../rbac/server-permissions.md) 的「请求体读上限」） | [internal/server/server.go](../../../internal/server/server.go) |
 | 桶地址与密钥的配置校验 | [internal/config/config.go](../../../internal/config/config.go) |
 
 ---
