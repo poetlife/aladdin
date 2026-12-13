@@ -188,6 +188,7 @@ const (
 	codeInvalidArgument    = 3
 	codeAlreadyExists      = 6
 	codePermissionDenied   = 7
+	codeResourceExhausted  = 8
 	codeFailedPrecondition = 9
 	codeUnimplemented      = 12
 	codeUnavailable        = 14

@@ -36,6 +36,7 @@
 | 一个 HTTP 路径在指标与日志里归一到哪个取值（有界：精确过程名 / 发布地址前缀 / `unmatched`） | `telemetryMiddleware.procedureOf` | [internal/server/middleware.go](../internal/server/middleware.go) |
 | 一个路径是不是基础设施过程（健康检查、反射；按精确过程名，不吃前缀） | `isInfraProcedure` | [internal/server/middleware.go](../internal/server/middleware.go) |
 | 对外报告的服务清单（健康检查与 gRPC 反射共用；由注册动作收集，不另写一份） | 注册时收集的服务名 | [internal/server/server.go](../internal/server/server.go) |
+| 请求体读上限（每个 Connect 服务共用一个缺省） | `defaultReadMaxBytes` 与公共 handler options | [internal/server/server.go](../internal/server/server.go) |
 | 一个上报端标识是否合法（`web` / `cli` 白名单） | `observability.ClientFromHeader` | [internal/observability/client-id.go](../internal/observability/client-id.go) |
 | 一次请求里"这次是谁"怎么从内层传到外层的请求留痕 | 请求级主体载体（`WithSubject` 顺带回填，留痕读它） | [internal/server/interceptor/authn.go](../internal/server/interceptor/authn.go) / [internal/server/middleware.go](../internal/server/middleware.go) |
 | 一个裸 trace_id 是否合法（32 位小写十六进制、非全零） | `observability.ValidTraceID`；前端等价实现是 `parseTraceID` | [internal/observability/tracing.go](../internal/observability/tracing.go) |

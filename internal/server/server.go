@@ -152,16 +152,25 @@ type SkillStores struct {
 	Remote skill.Remote
 }
 
-// galaxyReadMaxBytes 是创作服务的单条消息读上限。
+// defaultReadMaxBytes 是**所有** Connect 服务的单条消息读上限。
 //
 // 必须显式设：connect-go 的默认是**不限制大小**，而请求体由客户端决定大小。
-// 没有它，一个几百 MB 的请求体在被领域层拒绝之前就已经整份读进内存了。
+// 没有它，一个几百 MB 的请求体在被领域层拒绝之前就已经整份读进内存了——进程的
+// MemoryMax 是 256M（见 deploy/aladdin-server.service），一次这样的请求就足以
+// 把整个服务端连同其它在途请求一起打死。
 //
-// **内容不走请求体**：草稿是一组「路径 → 摘要」的清单，字节由客户端直传进对象
-// 存储。因此这个上限对的是清单本身——它的最坏情况是文件数上限乘单条路径的长度
-// 上限（1000 × 512 字节 ≈ 500 KiB），取 1 MiB 足够，且离"任何一份内容的大小"
-// 都无关。
-const galaxyReadMaxBytes = 1 << 20
+// 取值 1 MiB 的依据是**每个方法的请求体都远小于它**，而不是"大致够用"：
+//
+//   - 内容与字节都不走请求体。草稿是一组「路径 → 摘要」的清单，它的最坏情况是
+//     文件数上限乘单条路径长度（1000 × 512 字节 ≈ 500 KiB），而字节由客户端直传
+//     进对象存储（见 docs/design/objectstore/README.md）；头像与资产同理。
+//   - 其余方法传的是标识、枚举、短文本与有界列表。
+//
+// 确实需要更大上限的服务**单独覆盖**（在它自己的 handler options 里再给一条
+// connect.WithReadMaxBytes），而不是把这里的缺省抬高：缺省是给"没有理由特别
+// 申请"的方法用的，抬高它等于让每个方法都失去这条保护。目前没有这样的服务——
+// 这一条本身是判据：出现一个，就要说清它为什么必须例外。
+const defaultReadMaxBytes = 1 << 20
 
 // New 按配置装配服务端。
 //
@@ -269,6 +278,9 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 	// 两条拦截器都同时适用于三种协议，也同时覆盖 unary 与流式调用。
 	failureInterceptor := &interceptor.FailureInterceptor{Logger: logger}
 	opts := []connect.HandlerOption{
+		// 读上限放在**公共**选项里，一处覆盖全部服务：connect-go 的默认是不限制，
+		// 而请求体大小由客户端决定（见 defaultReadMaxBytes）。
+		connect.WithReadMaxBytes(defaultReadMaxBytes),
 		connect.WithInterceptors(failureInterceptor, authorizer.Interceptor()),
 	}
 	rbacPath, rbacHandler := rbacv1connect.NewRBACServiceHandler(NewRBACService(store, engine, lifecycleGate), opts...)
@@ -309,9 +321,10 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 	// 给它一个明确的收摊信号，否则每次停服都要等满 shutdownGrace 才把它掐掉。
 	shuttingDown := make(chan struct{})
 
-	// 创作服务：正文由客户端决定大小（草稿与校验请求），因此显式设了读上限
-	// （见 galaxyReadMaxBytes）。头像那种"字节在请求体里"的入口已经没有了——
-	// 两条上传链路都改成了直传。
+	// 创作服务。它**不需要**单独的读上限：草稿是一组「路径 → 摘要」的清单，字节
+	// 由客户端直传进对象存储，因此公共的 defaultReadMaxBytes 对它的最坏情况
+	// （文件数上限 × 单条路径长度 ≈ 500 KiB）仍然有余量。少一处覆盖就少一个
+	// "这个服务到底是多少"的问题。
 	galaxyCore := galaxy.NewService(galaxy.Deps{
 		Store:  gal.Projects,
 		Assets: gal.Assets,
@@ -321,10 +334,7 @@ func New(cfg config.ServerConfig, logger *zap.Logger, metrics *observability.Met
 		Logger: logger,
 	})
 	galaxySrv := NewGalaxyService(galaxyCore, logger)
-	galaxyOpts := append([]connect.HandlerOption{
-		connect.WithReadMaxBytes(galaxyReadMaxBytes),
-	}, opts...)
-	galaxyPath, galaxyHandler := galaxyv1connect.NewGalaxyServiceHandler(galaxySrv, galaxyOpts...)
+	galaxyPath, galaxyHandler := galaxyv1connect.NewGalaxyServiceHandler(galaxySrv, opts...)
 	registerService(galaxyv1connect.GalaxyServiceName, galaxyPath, galaxyHandler)
 
 	// galaxy 往事件通道里注册它的主题类型。**属主自己给权限码与归属判定**，
