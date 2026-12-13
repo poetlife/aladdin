@@ -3,7 +3,10 @@
 package rbac_test
 
 import (
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,6 +22,7 @@ import (
 	_ "github.com/poetlife/aladdin/api/gen/aladdin/galaxy/v1"
 	_ "github.com/poetlife/aladdin/api/gen/aladdin/identity/v1"
 	_ "github.com/poetlife/aladdin/api/gen/aladdin/ops/v1"
+	_ "github.com/poetlife/aladdin/api/gen/aladdin/profile/v1"
 	rbacv1 "github.com/poetlife/aladdin/api/gen/aladdin/rbac/v1"
 	_ "github.com/poetlife/aladdin/api/gen/aladdin/skill/v1"
 	_ "github.com/poetlife/aladdin/api/gen/aladdin/telemetry/v1"
@@ -215,6 +219,70 @@ func TestStreamingMethodsDoNotTakeScopeFromRequestField(t *testing.T) {
 	if streamed == 0 {
 		t.Fatal("未检查到任何流式方法：proto 描述符可能未注册")
 	}
+}
+
+// TestAllProtoServicesAreRegistered 校验每个声明了 service 的 proto 文件
+// 都已被本测试文件导入（即已注册到全局描述符表）。
+//
+// 存在的理由很具体：上面的全量注解校验遍历的是**已注册的**描述符，而不是
+// api/proto/ 下的文件。漏导一个包不会让任何用例失败——它只是让那个服务的方法
+// 从所有检查里消失，表现为"什么都没检查到"却一路绿灯。profile/v1 就这么漏过。
+//
+// 判据是文件级而不是服务级：生成包是按 proto 文件组织的，导入一个包就等于登记
+// 它那个文件的描述符。
+func TestAllProtoServicesAreRegistered(t *testing.T) {
+	root := "../../api/proto"
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".proto") {
+			return nil
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		// 只关心"这个文件定义了服务"，不看 service 关键字出现在注释里的情况：
+		// 这里用最笨的行扫描，因为判错的代价只是多查一个没有服务的文件。
+		if !containsServiceDeclaration(string(raw)) {
+			return nil
+		}
+		file, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		files = append(files, filepath.ToSlash(file))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("扫描 %s 失败: %v", root, err)
+	}
+	if len(files) == 0 {
+		t.Fatal("没有在 api/proto 下找到任何服务：判据本身可能失效了")
+	}
+
+	for _, name := range files {
+		if _, findErr := protoregistry.GlobalFiles.FindFileByPath(name); findErr != nil {
+			t.Errorf("%s 声明了服务但没有被导入（描述符未注册）：该服务的方法会从全部注解校验里消失，"+
+				"请在 import 块里补一行 blank import。查找失败: %v", name, findErr)
+		}
+	}
+}
+
+// containsServiceDeclaration 判定一份 proto 源里有没有顶层 service 声明。
+func containsServiceDeclaration(src string) bool {
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "service ") {
+			return true
+		}
+	}
+	return false
 }
 
 // eachMethod 遍历本仓库 proto 中定义的所有 gRPC 方法。
